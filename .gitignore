@@ -1,0 +1,19 @@
+# Cambc toolchain & local workspace artifacts
+cambc
+.cambc/
+bots/*/.cambc/
+bots/*/build/
+bots/*/target/
+bots/*/compile_commands.json
+
+# Match outputs, replays, logs & submission archives
+matches/
+replays/
+*.zip
+*.camstat
+stats*.json
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/

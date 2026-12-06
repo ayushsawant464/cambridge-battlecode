@@ -1,0 +1,894 @@
+====================================================================================================
+CAMBRIDGE BATTLECODE 2026 (cambc2026a) — RED-TEAM AUDIT & FAILURE MODE SPECIFICATION
+====================================================================================================
+Document: tests/vulnerabilities.txt
+Auditor: Subagent 2 (Red-Team Auditor & Regression Test Specialist)
+Target: strategy_spec.md (v1.0.0)
+Verified against: game_environment_model.md, champion_counter_graph.md, GameRules.md, BotAPIPython.md
+Status: ACTIVE AUDIT & HARDENING ACTION REQUIRED
+====================================================================================================
+
+EXECUTIVE AUDIT SUMMARY:
+The Master Strategy Specification (`strategy_spec.md`) exhibits strong micro combat concepts (attack reset
+chaining, stun locking, stun-immune banking with Marcella), but suffers from 20 CRITICAL and HIGH severity
+flaws in macro economy, distributed multi-agent coordination, fog-of-war belief modeling, phase transition
+triggers, and Wasm runtime safety. If deployed unpatched, these vulnerabilities will cause:
+1. Complete economic collapse on maps >= 50x50 due to 0-distance utility modeling and camp swarming.
+2. Permanent bricking of team camp respawns through improper ward placement.
+3. Sudden game losses at Round 2,000 by hoarding carried gems past the banking deadline.
+4. Silent memory truncation bugs wrapping camp IDs > 63 on large maps.
+5. Runtime Wasm fuel exhaustion timeouts and exceptions when dead or channeling.
+
+Below is the exhaustive catalog of all 20 vulnerabilities, detailing exact failure scenarios,
+mathematical breaking points, game outcome impacts, algorithmic fixes, and regression test specs.
+
+====================================================================================================
+TABLE OF CONTENTS
+====================================================================================================
+GROUP 1: MAP ADAPTATION & FARMING TRADEOFFS (V-01 to V-04)
+GROUP 2: OPPONENT MODELING & FOG-OF-WAR BELIEF STATES (V-05 to V-08)
+GROUP 3: PHASE TRANSITIONS & STRATEGY BREAKING POINTS (V-09 to V-12)
+GROUP 4: TECHNICAL, PROTOCOL & MECHANICAL VULNERABILITIES (V-13 to V-20)
+
+====================================================================================================
+GROUP 1: MAP ADAPTATION & FARMING TRADEOFFS
+====================================================================================================
+
+----------------------------------------------------------------------------------------------------
+[V-01] STATIC CAMP PRIORITY LADDER DISREGARDS DISTANCE & TRAVEL TIME (ZERO YIELD-PER-TURN MODEL)
+----------------------------------------------------------------------------------------------------
+Category: Macro Economy & Spatial Pathing
+Severity: CRITICAL
+Reference in strategy_spec.md: Section 3.1 A (Lines 203-210)
+Reference in game_environment_model.md: Section 3.1 & 8.1
+
+1. Failure Scenario & Breaking Point:
+   In Section 3.1 A, camps are ranked strictly by a static hierarchy:
+     1. Gem Clusters (7 gems, 0 gold)
+     2. Wolf Camps (4 gems, 40 gold)
+     3. Elk Camps (15 gems, 90 gold)
+     4. Golem Camps (36 gems, 160 gold)
+     5. Monolith
+   Consider a 100x100 map (e.g. `01big-world` or `01corridors`).
+   A champion (e.g. Vesper Vale) is at (10, 10).
+   - Candidate Camp A: A 7-gem cluster at (85, 90). Distance = 80 Chebyshev tiles.
+   - Candidate Camp B: An Elk camp (15 gems, 90 gold) at (15, 12). Distance = 5 Chebyshev tiles.
+   Under the spec, Camp A is Tier 1 and Camp B is Tier 3. Vesper selects Camp A.
+   Time to complete Camp A:
+     TravelTime = 80 rounds.
+     ClearTurns = 2 rounds.
+     CaptureTime = 5 rounds.
+     Total Turns = 87 rounds.
+     Gems Yield per Round = 7 / 87 = 0.080 gems/round.
+   Time to complete Camp B:
+     TravelTime = 5 rounds.
+     ClearTurns = 12 rounds.
+     CaptureTime = 5 rounds.
+     Total Turns = 22 rounds.
+     Gems Yield per Round = 15 / 22 = 0.681 gems/round (8.5x higher!) PLUS 90 gold (4.09 gold/round).
+   Because the strategy lacks distance-discounted yield modeling, Vesper marches 80 rounds across
+   the map for a measly 7 gems, ignoring massive nearby farm. If the cluster was already taken in fog,
+   she arrives at round 80 to an empty tile, yielding 0.00 gems/round.
+
+2. Impact on Match Outcome:
+   Catastrophic economic collapse on all maps >= 50x50. The bot spends 70%+ of the match walking
+   with zero income, forfeiting item spikes, emblems, and score to an opponent that farms locally.
+
+3. Required Architectural / Algorithmic Fix:
+   Replace the static tier list with a dynamic Expected Yield per Turn (EYPT) utility formula:
+     Utility(C) = [w_gem * Gems(C) + w_gold * Gold(C)] / [TravelDist(pos, C) + TurnsToClear(C) + 5] - RiskPenalty(C)
+   where:
+     TravelDist = DistanceField shortest-path distance.
+     TurnsToClear(C) = ceil(CampHP / TeamAvailableDPS).
+     RiskPenalty(C) = EnemyProximityWeight / (DistToEnemySpawn + 1) if unwarded.
+
+4. Regression Test Case Specification:
+   Test Name: `test_camp_utility_distance_discounting`
+   File: `tests/test_camp_utility.py`
+   Setup: Map 100x100. Unit at (10, 10). Cluster at (90, 90) [7 gems, 0 gold]. Elk at (14, 14) [15 gems, 90 gold].
+   Assertion: Utility(Elk) > Utility(Cluster) by at least 300%. The selector must choose the Elk camp.
+
+
+----------------------------------------------------------------------------------------------------
+[V-02] SINGLE GLOBAL TARGET CAMP CAUSES SWARM CANNIBALIZATION & IDLE WASTE
+----------------------------------------------------------------------------------------------------
+Category: Multi-Agent Coordination & Resource Allocation
+Severity: CRITICAL
+Reference in strategy_spec.md: Section 5.1 & 5.2 A (Lines 443-464, 526-532)
+Reference in game_environment_model.md: Section 8.4 (Lines 565-570)
+
+1. Failure Scenario & Breaking Point:
+   In Shared Memory Byte 0-1, the protocol defines exactly ONE `target_camp_id` (6 bits, 0..63) and a
+   `camp_locked` bit for the entire team.
+   In a 4- or 5-champion match, all living champions read Byte 0-1 and navigate to this single camp.
+   Suppose the target is a Wolf camp (1,350 HP, 4 gems, 40 gold).
+   - All 4 champions converge. Monsters die in 1 round to combined DPS.
+   - Now the camp enters `CampGroupRewardAvailable` (5-round capture countdown).
+   - Under Section 3.2 B ("Single-Occupant Invariant"), exactly one champion stands on the capture tile.
+   - The other 3 champions stand around on the perimeter doing nothing for 5 full rounds!
+   - Total team throughput is 1 camp every ~12 rounds = 0.083 camps/round across the entire 4-man team.
+   - If instead champions split-farmed (Vendetta clears solo, Vesper + Marcella clear an Elk),
+     throughput would be 0.25 to 0.35 camps/round (300% higher!).
+   - WORSE: If two champions accidentally remain in the spawn region at Phase 1.3 when the timer hits 0,
+     the reward is split: floor(4 / 2) = 2 gems each and floor(40 / 2) = 20 gold each, completely starving
+     Vesper Vale's gold accelerator.
+
+2. Impact on Match Outcome:
+   Severe farm under-utilization, delayed emblem spikes by 300-500 rounds, and loss of map control
+   as the enemy farms multiple quadrants simultaneously.
+
+3. Required Architectural / Algorithmic Fix:
+   Decentralize camp assignment. Do NOT lock all champions to a single camp ID in shared memory.
+   Instead:
+   - Each champion evaluates camps independently using their personal EYPT utility.
+   - Shared memory Byte 0-1 should only be used as a "RALLY_FLAG" for major objectives (Golem / Monolith),
+     or to broadcast Sector Claims (e.g. bitmask of claimed camp clusters).
+   - If a champion claims a small camp, nearby allies skip that camp in their utility evaluation.
+
+4. Regression Test Case Specification:
+   Test Name: `test_decentralized_camp_assignment_no_cannibalization`
+   File: `tests/test_camp_utility.py`
+   Setup: 3 living champions. 3 separated Wolf camps available within 15 tiles.
+   Assertion: All 3 champions must target distinct camps. Zero champions share the same destination.
+
+
+----------------------------------------------------------------------------------------------------
+[V-03] PERMANENT CAMP BRICKING VIA ACCIDENTAL WARD PLACEMENT ON MONSTER SPAWN TILES
+----------------------------------------------------------------------------------------------------
+Category: Mechanics Exploitation & Environmental Integrity
+Severity: CRITICAL
+Reference in strategy_spec.md: Section 3.2 C (Lines 250-256)
+Reference in game_environment_model.md: Section 4.4 & 5.1 (Lines 179, 217-220)
+
+1. Failure Scenario & Breaking Point:
+   In Section 3.2 C, champions capturing a camp are instructed:
+     "Deploy personal wards 2 tiles outward to eliminate blind spots."
+   In `game_environment_model.md` Section 5.1:
+     "Camp Respawn Resolution: If ANY spawn tile is occupied or obstructed (by a champion, ward, or lock),
+      the respawn of the entire group is delayed by 1 round until all constituent tiles are clear."
+   In `game_environment_model.md` Section 4.4:
+     "Wards are permanent (`ward_lifetime = -1`), cannot be damaged, and cannot be destroyed by enemy basic attacks."
+   If a champion drops a ward 2 tiles away into foliage that happens to be an uncollected gem cluster tile
+   or a secondary spawn tile of a multi-tile camp group (e.g. Wolf pair, Elk 2x1, Golem):
+   - That spawn tile is permanently occupied by an indestructible ward.
+   - When the camp is captured and counts down its respawn cooldown to 0, the engine detects the ward.
+   - Respawn is postponed by 1 round every single round.
+   - THE CAMP GROUP WILL NEVER RESPAWN FOR THE REMAINING 2,000 ROUNDS OF THE MATCH!
+
+2. Impact on Match Outcome:
+   Permanent loss of team jungle economy. Placing just two accidental wards can wipe out 40% of the team's
+   recurring gem and gold income for the entire match.
+
+3. Required Architectural / Algorithmic Fix:
+   Implement an impassable spawn tile mask for consumables and wards:
+     `camp_spawn_mask = cambc.game_map.camp_groups().spawn_tiles()`
+   Before calling `champion.place_ward(pos)`:
+     `assert not camp_spawn_mask.is_set(pos)`, and filter `valid_ward_tiles &= ~camp_spawn_mask`.
+   Never allow ward or lock placement on any historical camp spawn tile.
+
+4. Regression Test Case Specification:
+   Test Name: `test_ward_placement_excludes_camp_spawn_tiles`
+   File: `tests/test_micro_combat.py`
+   Setup: Champion adjacent to camp spawn tile. Ward placement candidates evaluated.
+   Assertion: Candidate tiles that intersect `camp_group.spawn_tiles()` must be strictly excluded from the placement mask.
+
+
+----------------------------------------------------------------------------------------------------
+[V-04] CAMP RESPAWN DELAY DEADLOCK CAUSED BY TRAVERSING SPAWN TILES
+----------------------------------------------------------------------------------------------------
+Category: Engine Mechanics & Pathing Constraints
+Severity: HIGH
+Reference in strategy_spec.md: Section 3.1 C (Lines 216-221)
+Reference in game_environment_model.md: Section 5.1 (Lines 217-220)
+
+1. Failure Scenario & Breaking Point:
+   Section 3.1 C states: "If timer == 0: Champions, wards, and locks must vacate all spawn tiles immediately."
+   However, pathfinding routines (`DistanceField.next_move_from()`) treat vacant ground tiles as passable.
+   When a camp group has `respawn_timer == 1` or `0`, allied champions pathing between an altar, shop,
+   or another camp step onto the empty spawn tile right during Phase 1.1 (Environment Upkeep).
+   - Phase 1.1 checks if all spawn tiles are clear. A champion is currently stepping on the tile.
+   - The engine postpones the respawn by 1 round.
+   - If that path is a common chokepoint, champions moving back and forth continuously re-trigger
+     the delay, keeping the camp dead for dozens or hundreds of rounds.
+
+2. Impact on Match Outcome:
+   Heavy delays in camp regeneration, reducing total harvestable gems across the match by 20-30%.
+
+3. Required Architectural / Algorithmic Fix:
+   Dynamic Pathing Obstacle Mask:
+   When computing `blocked_tiles` for `DistanceField.compute()`:
+   If any camp group has `group.state().is_respawning()` and `group.state().respawn_timer <= 2`:
+   Add all tiles in `group.spawn_tiles()` to the `blocked_tiles` bitboard. Pathfinding will steer champions
+   around the spawn region 2 rounds before spawn, ensuring 100% vacancy at `timer == 0`.
+
+4. Regression Test Case Specification:
+   Test Name: `test_pathfinding_avoids_imminent_respawn_tiles`
+   File: `tests/test_camp_utility.py`
+   Setup: Camp group at (20, 20) with respawn timer = 1. Unit paths from (19, 20) to (21, 20).
+   Assertion: Path must route around (20, 20) via diagonal (19, 21) -> (21, 20), leaving (20, 20) clear.
+
+
+====================================================================================================
+GROUP 2: OPPONENT MODELING & FOG-OF-WAR BELIEF STATES
+====================================================================================================
+
+----------------------------------------------------------------------------------------------------
+[V-05] ZERO BELIEF STATE IN FOG OF WAR CAUSING PHANTOM CAMP PATHING & INVADE BLINDNESS
+----------------------------------------------------------------------------------------------------
+Category: Opponent Modeling & Fog-of-War Reasoning
+Severity: CRITICAL
+Reference in strategy_spec.md: Section 5 & 6 (Entire spec lacks belief state tracking)
+Reference in game_environment_model.md: Section 3.4 & 4.3 (Lines 133-146, 169-173)
+
+1. Failure Scenario & Breaking Point:
+   Allies share zero vision. Over 90% of a 100x100 map is shrouded in fog.
+   The strategy currently has no belief state: it only knows about camps it has personally seen.
+   - At round 15, an enemy Vendetta executes an aggressive invade into our midline camps, clearing our
+     Wolf and Elk camps.
+   - Our bot, having not visited those camps yet, assumes they are alive and ripe for harvest.
+   - Our bot spends 20 turns navigating to the Elk camp.
+   - Upon arrival at round 35, the bot enters vision range and discovers the camp is in respawn cooldown!
+   - 20 turns are completely wasted.
+   - Even worse: The bot fails to exploit the global API: `cambc.global_submitted_gems(enemy_team)`
+     and map symmetry (`Vec2.reflect(symmetry)`).
+   - When the enemy banks 15 gems at round 25, the bot could have deduced that a 15-gem Elk was cleared
+     ~10 rounds prior, updating its map belief state without needing direct line-of-sight!
+
+2. Impact on Match Outcome:
+   Massive tempo loss from "phantom camp hunting". Vulnerability to enemy jungle invades and ambush traps.
+
+3. Required Architectural / Algorithmic Fix:
+   Implement a "Shadow Camp Belief Matrix":
+   1. Initialize each camp with status `PROBABLE_ALIVE`.
+   2. Map Symmetry Projection: When our team clears a camp on our side at round R, mark the symmetric
+      enemy camp as `ENEMY_PROBABLE_CLEARED` at round R + Delta.
+   3. Global Gem Inference: When `cambc.global_submitted_gems(enemy)` increases by G gems, match G
+      against candidate camp values (e.g. +15 gems = Elk, +36 gems = Golem, +7 gems = Cluster) and mark
+      the closest unobserved camp as `CLEARED_BY_ENEMY`.
+   4. Stale Camp Decay: Deduct utility from unvisited camps as round count increases.
+
+4. Regression Test Case Specification:
+   Test Name: `test_belief_state_enemy_camp_clearance_inference`
+   File: `tests/test_camp_utility.py`
+   Setup: Enemy global submitted gems jumps from 0 to 15. Camp at (40, 40) is an Elk (15 gems).
+   Assertion: Belief matrix marks the Elk camp as `CLEARED` and sets estimated respawn timer to 60.
+
+
+----------------------------------------------------------------------------------------------------
+[V-06] BUSH-BLINDNESS AMBUSH & INSTANT TIMER RESET ADJACENT TO 5-ROUND CAPTURE ZONES
+----------------------------------------------------------------------------------------------------
+Category: Tactical Micro & Vision Mechanics
+Severity: HIGH
+Reference in strategy_spec.md: Section 3.2 A & C (Lines 230-256)
+Reference in game_environment_model.md: Section 4.2 & 5.1 (Lines 163-168, 222-228)
+
+1. Failure Scenario & Breaking Point:
+   Under Section 3.2 A, a single ally stands on the camp spawn tile for 5 rounds to capture it.
+   Under `game_environment_model.md` Section 4.2:
+     "Outside Looking In: If a champion is outside a bush tile, line of sight terminates at the bush border.
+      The bush tile itself and all tiles behind it are obscured (fog-of-war)."
+   Suppose the camp spawn tile is 1 tile away from a bush cluster.
+   - An enemy assassin (Heart of Ruin or Vendetta) conceals inside the bush.
+   - Our lone capturer stands on the capture tile. At round 4 of capture (`capture_timer == 1`),
+     the capturer is 1 round away from securing 15 gems and 90 gold.
+   - Enemy Heart of Ruin dashes 2 tiles from the bush directly onto our capturer:
+     - Deals 1.5 * Focus landing damage.
+     - Stuns our capturer for 1 round!
+   - Capture timer INSTANTLY RESETS TO 5 ROUNDS (`game_environment_model.md` Section 5.1: contested/enemy entry).
+   - Enemy Vendetta follows up with double-attack burst (212 damage), executing our stunned capturer.
+   - Enemy steals all gems and restarts capture.
+
+2. Impact on Match Outcome:
+   Loss of high-value camps at 90% progress; death of allied carries and feeding of 100 gold kill bounties.
+
+3. Required Architectural / Algorithmic Fix:
+   Pre-Capture Bush Reconnaissance Protocol:
+   Before a champion commits to holding a 5-round capture tile:
+   1. The team must verify that all bush tiles within Chebyshev distance 2 of the capture zone are cleared.
+   2. If a bush cluster is present, a high-HP frontline champion (Marcella / Ryth) must step into the bush
+      to reveal the entire cluster, OR a ward must be placed inside the bush.
+   3. The capturer must not stand alone if adjacent bushes remain shrouded in fog.
+
+4. Regression Test Case Specification:
+   Test Name: `test_pre_capture_bush_sweep_requirement`
+   File: `tests/test_micro_combat.py`
+   Setup: Camp capture available with adjacent unwarded bush at distance 1.
+   Assertion: Bot refuses to enter stationary capture hold until bush tile is revealed or warded.
+
+
+----------------------------------------------------------------------------------------------------
+[V-07] INTER-ROUND SIGHTING STALENESS & RACE CONDITION OVERWRITES IN SHARED MEMORY
+----------------------------------------------------------------------------------------------------
+Category: Multi-Agent Synchronization & Memory Protocol
+Severity: HIGH
+Reference in strategy_spec.md: Section 5.2 B (Lines 465-473, 534-539)
+Reference in game_environment_model.md: Section 2.3 & 5.2 (Lines 94-99, 246-250)
+
+1. Failure Scenario & Breaking Point:
+   In Section 5.2 B, Byte 2-3 holds a single enemy sighting: `enemy_spotted` (1 bit) + `enemy_pos_index` (14 bits).
+   Consider a round where:
+   - Champion 0 (acting first) spots an enemy carry (Vesper) with 30 gems at (20, 25).
+     Champ 0 calls `write_enemy_sighting(Vec2(20, 25), 1, True)`.
+   - Champion 1 (acting second) spots an enemy tank (Ryth) with 0 gems at (80, 80).
+     Champ 1 calls `write_enemy_sighting(Vec2(80, 80), 0, False)`.
+   - Champ 1's call OVERWRITES Champ 0's sighting in Byte 2-3!
+   - Now, living teammates acting after Champ 1 (e.g. Vendetta looking for an assassin dive) only see Ryth
+     at (80, 80) and completely lose track of the 30-gem Vesper at (20, 25)!
+   - Additionally, if Champ 2 acts and sees NO enemies, what does Champ 2 write? If Champ 2 leaves it alone,
+     is the sighting still valid? If Champ 2 clears it, all sightings are erased before Champ 3 even acts!
+
+2. Impact on Match Outcome:
+   Team target focus is erratic and thrashing. High-value gem carriers escape while allies chase tanks.
+
+3. Required Architectural / Algorithmic Fix:
+   Sighting Priority Filter:
+   Only overwrite Byte 2-3 if the new sighting has strictly higher tactical priority:
+     Priority = (CarriedGems * 10) + (50 if is_carry else 0) - DistanceToAltar
+   Never overwrite a high-priority sighting (gem carrier / carry) with a low-priority sighting (0-gem tank).
+   Add a 2-bit `sighting_priority` field or preserve sightings until the round advances.
+
+4. Regression Test Case Specification:
+   Test Name: `test_shared_memory_sighting_priority_overwrite`
+   File: `tests/test_shared_memory.py`
+   Setup: Write high-value sighting (30 gems). Attempt to overwrite with low-value tank sighting.
+   Assertion: Sighting buffer retains high-value sighting; ignores low-value overwrite.
+
+
+----------------------------------------------------------------------------------------------------
+[V-08] ASYMMETRIC VISION SIGHTING MASTER FAILURE WHEN LOWEST HANDLE CHAMPION DIES
+----------------------------------------------------------------------------------------------------
+Category: System Architecture & Clock Synchronization
+Severity: HIGH
+Reference in strategy_spec.md: Section 5.2 E & 6.1 (Lines 495-504, 600-602)
+Reference in game_environment_model.md: Section 5.2 (Lines 250-252)
+
+1. Failure Scenario & Breaking Point:
+   In Section 6.1: "Before acting on an enemy sighting in Byte 2–3, champions verify that
+   `sync_round == cambc.round_number() & 0x07FF`. Sightings from previous rounds are discarded immediately."
+   In Section 5.3: `write_round_sync` writes `sync_round`.
+   Who is responsible for calling `write_round_sync`?
+   If Champion 0 is designated to write `sync_round`, and Champion 0 is killed:
+   - Champion 0 is dead for 60 rounds (`RESPAWN_TIME = 60`).
+   - While dead, Champion 0 cannot see the map.
+   - If Champion 0 does not update `sync_round`, then for 60 rounds `sync_round` remains frozen at round R!
+   - Every living teammate reads `sync_round != current_round` and discards ALL enemy sightings as stale!
+   - Shared memory inter-bot coordination completely shuts down for 60 rounds whenever Champ 0 dies!
+
+2. Impact on Match Outcome:
+   Total blindness and coordination failure across the team for 60 rounds following Champ 0's death.
+
+3. Required Architectural / Algorithmic Fix:
+   Dynamic Sync Master Election:
+   At the start of every champion's turn:
+   ```python
+   living_allies = [c for c in cambc.champions(me.team()) if c.is_alive()]
+   sync_master_handle = min(c.handle() for c in living_allies)
+   if me.handle() == sync_master_handle:
+       SharedMemoryCoordinator.write_round_sync(directive, fallback)
+   ```
+   If Champ 0 dies, the next living champion automatically inherits the master sync clock.
+
+4. Regression Test Case Specification:
+   Test Name: `test_sync_master_failover_on_champion_death`
+   File: `tests/test_shared_memory.py`
+   Setup: Champ 0 is marked dead. Champ 1 takes turn.
+   Assertion: Champ 1 must update `sync_round` to match current round, preventing clock freeze.
+
+
+====================================================================================================
+GROUP 3: PHASE TRANSITIONS & STRATEGY BREAKING POINTS
+====================================================================================================
+
+----------------------------------------------------------------------------------------------------
+[V-09] ROUND LIMIT TERMINATION BANKING DEADLOCK (TIEBREAKER METRIC 1 CATASTROPHE)
+----------------------------------------------------------------------------------------------------
+Category: Win-Condition Mechanics & Endgame Strategy
+Severity: CRITICAL
+Reference in strategy_spec.md: Section 3.3 A (Lines 262-268)
+Reference in game_environment_model.md: Section 1.2 & 1.3 (Lines 33-45)
+
+1. Failure Scenario & Breaking Point:
+   Under Section 3.3 A, the banking triggers are:
+     1. Standard Carry Limit: Carried Gems >= 15.
+     2. Proximity Opportunity: Carried Gems >= 10 and distance <= 8 tiles to altar.
+     3. Endgame Push: Tributed + Carried >= 1,000.
+   Now consider Round 1,970 of 2,000 (`MAX_ROUNDS = 2000`).
+   - Team score: Team A (us) = 450 tributed gems. Team B = 460 tributed gems.
+   - Our Marcella is carrying 14 gems. Our Vesper is carrying 8 gems. Distance to altar = 12 tiles.
+   - Because 14 < 15 and 8 < 15, and distance 12 > 8, NEITHER champion triggers `BANKING`!
+   - They continue in `FARMING` state, attacking camps until round 2,000 expires.
+   - At Round 2,000, match terminates.
+   - In `game_environment_model.md` Section 1.3:
+     "Priority 1 Tiebreaker: Tributed Gems. Strictly permanent score; carried gems are completely ignored."
+   - Final Score: Team B wins 460 to 450!
+   - Our team held 22 carried gems which would have won the match 472 to 460, but were never deposited!
+
+2. Impact on Match Outcome:
+   Direct, unforced loss at round 2,000 despite having more total collected gems than the opponent.
+
+3. Required Architectural / Algorithmic Fix:
+   Hard Round-Limit Banking Directive:
+   ```python
+   time_to_bank = dist_to_altar + ceil(carried_gems / 10) + 10  # safety margin
+   if cambc.round_number() >= MAX_ROUNDS - time_to_bank and carried_gems >= 1:
+       state = STATE_BANKING_EMERGENCY
+   ```
+   Every living champion carrying at least 1 gem must drop everything and rush the nearest altar
+   to complete tribute before Round 2,000.
+
+4. Regression Test Case Specification:
+   Test Name: `test_endgame_round_limit_emergency_banking_transition`
+   File: `tests/test_phase_transitions.py`
+   Setup: Round = 1975. Carried gems = 6. Distance to altar = 10.
+   Assertion: State machine transitions immediately to `BANKING`, overriding standard 15-gem threshold.
+
+
+----------------------------------------------------------------------------------------------------
+[V-10] ENEMY WIN-THREAT BLINDNESS (PASSIVELY FARMING WHILE ENEMY SCORES 1,000 GEMS)
+----------------------------------------------------------------------------------------------------
+Category: Macro Decision Making & Threat Assessment
+Severity: CRITICAL
+Reference in strategy_spec.md: Section 3.1 & 3.3 (Entire spec lacks opponent tribute interception)
+Reference in game_environment_model.md: Section 1.2 (Lines 28-32)
+
+1. Failure Scenario & Breaking Point:
+   Enemy team has accumulated 920 tributed gems.
+   An enemy Marcella holding 85 gems walks up to an altar and starts channeling tribute (`submit_gems`).
+   Channel duration: ceil(85 / 10) = 9 turn ends.
+   Our bots are farming in their own jungle, carrying 5 gems each.
+   - Because our bots only monitor their own carried gems and local camps, their macro directive remains `FARMING`.
+   - The bots continue hitting wolves for 9 rounds.
+   - At round R+9, enemy Marcella's channel resolves at turn start.
+   - Enemy team reaches 1,005 tributed gems.
+   - `game_environment_model.md` Section 1.2: Instant Victory! Enemy wins immediately!
+   - Our bots had 9 full rounds to dive the altar, stun Marcella, or deploy an Altar Lock, but did nothing!
+
+2. Impact on Match Outcome:
+   Sudden, unexpected instant defeat while actively farming.
+
+3. Required Architectural / Algorithmic Fix:
+   Global Win-Threat Interrupt Hook:
+   Every champion checks:
+   ```python
+   enemy_tributed = cambc.global_submitted_gems(enemy_team)
+   if enemy_tributed + enemy_known_carried >= 900 or enemy_is_channeling_at_altar:
+       broadcast_macro_directive(DIRECTIVE_CONTEST_ALTAR)
+   ```
+   When `DIRECTIVE_CONTEST_ALTAR` is active, all farming states are preempted. Champions dash/path
+   directly to the threatened altar to interrupt the channel via stun, kill, or Altar Lock.
+
+4. Regression Test Case Specification:
+   Test Name: `test_enemy_win_threat_preempts_farming`
+   File: `tests/test_phase_transitions.py`
+   Setup: Enemy score = 930. Enemy spotted adjacent to altar. Ally is currently in `FARMING` state.
+   Assertion: State transitions immediately to `CONTEST_ALTAR`; target destination switches to altar.
+
+
+----------------------------------------------------------------------------------------------------
+[V-11] SOLO BANKER AMBUSH & MASSIVE GEM FEEDING (LACK OF BANKER ESCORT THRESHOLD)
+----------------------------------------------------------------------------------------------------
+Category: Macro Security & Team Peeling
+Severity: HIGH
+Reference in strategy_spec.md: Section 3.3 A & B (Lines 262-273)
+Reference in game_environment_model.md: Section 9.1 (Lines 580-585)
+
+1. Failure Scenario & Breaking Point:
+   Under Section 3.3 A, Marcella collects 25 gems and transitions to `BANKING`.
+   She paths alone through fog toward the central altar.
+   - The enemy team has 3 champions waiting in ambush in bushes flanking the altar.
+   - Marcella reaches Chebyshev distance 1 and initiates tribute (duration: ceil(25/10) = 3 turn ends).
+   - Although Marcella is immune to stuns (Section 3.3 B), she is NOT immune to damage!
+   - On the enemy turn, 3 champions focus fire:
+     - Enemy Vendetta (106 STR + double attack = 212 dmg)
+     - Enemy Vesper Vale (80 STR + double attack = 160 dmg)
+     - Enemy Heart of Ruin (Slot 1 Dash = 150 dmg + 45 basic = 195 dmg)
+     Total damage = 567 dmg/round!
+   - Marcella (1,200 HP) collapses in 2 rounds before the 3-turn tribute can resolve!
+   - Marcella dies. All 25 gems DROP onto the altar tile (`game_environment_model.md` Section 9.1).
+   - Enemy Vendetta claims all 25 gems, triggers kill-reset, and deposits them at the same altar!
+   - 50-gem swing (-25 for us, +25 for enemy), sealing the game.
+
+2. Impact on Match Outcome:
+   Massive gem feed, turning a winning lead into an immediate deficit.
+
+3. Required Architectural / Algorithmic Fix:
+   Escort Protocol & Safe Banking Invariant:
+   1. If a banker carries >= 20 gems (or >= 15 if enemies are alive), banking ALONE is forbidden.
+   2. Shared memory Byte 5 sets `banker_peel_req = True` and Byte 6 sets `macro_directive = ESCORT_BANKER`.
+   3. Teammates must advance 2-3 tiles ahead of the banker to sweep bushes and establish a perimeter.
+   4. If enemies are present at the altar, banker must wait at Chebyshev distance 3 until teammates engage.
+
+4. Regression Test Case Specification:
+   Test Name: `test_banker_escort_threshold_activation`
+   File: `tests/test_phase_transitions.py`
+   Setup: Banker carries 25 gems. Enemy alive. Teammate checks macro directive.
+   Assertion: Macro directive is `ESCORT_BANKER`; teammate paths to altar perimeter, not away to farm.
+
+
+----------------------------------------------------------------------------------------------------
+[V-12] INFINITE KITING RETREAT LOOP LEADING TO BASE CORNERING AND MAP CESSION
+----------------------------------------------------------------------------------------------------
+Category: Micro Tactical Combat & Spatial Boundaries
+Severity: MEDIUM
+Reference in strategy_spec.md: Section 4.4 (Lines 427-433)
+Reference in game_environment_model.md: Section 3.1 & 3.3 (Lines 105-112, 131)
+
+1. Failure Scenario & Breaking Point:
+   In Section 4.4, ranged kiting logic is defined:
+     "If melee enemy steps to distance 2, Vesper steps away to maintain Chebyshev distance 3."
+   What happens when Vesper is kited toward the map edge or a corner wall?
+   - The enemy advances +1 step.
+   - Vesper steps -1 step backwards.
+   - After 8 steps, Vesper reaches the map boundary / corner wall.
+   - Vesper has no legal backward tiles.
+   - The kiting logic fails to evaluate circular flanking or dash-through escape.
+   - Vesper is cornered against the wall, trapped at distance 1, and eliminated by melee burst.
+
+2. Impact on Match Outcome:
+   Death of primary ranged hyper-carry without using available mobility tools.
+
+3. Required Architectural / Algorithmic Fix:
+   Tangential & Hole-Hopping Kiting Escape:
+   When distance to map boundary or impassable obstacle is <= 2:
+   - Kiting direction must pivot tangentially (90 degrees relative to enemy pursuit vector).
+   - If trapped, use Slot 1 Dash (2 tiles) to leap OVER the enemy or across an intervening hole/wall
+     into open terrain.
+
+4. Regression Test Case Specification:
+   Test Name: `test_kiting_corner_escape_tangential_pivot`
+   File: `tests/test_micro_combat.py`
+   Setup: Vesper at (1, 10), enemy at (2, 10). Left boundary is x=0 (wall).
+   Assertion: Movement step must be North (1, 11) or South (1, 9), not blocked West (0, 10).
+
+
+====================================================================================================
+GROUP 4: TECHNICAL, PROTOCOL & MECHANICAL VULNERABILITIES
+====================================================================================================
+
+----------------------------------------------------------------------------------------------------
+[V-13] 8-BYTE SHARED MEMORY BITFIELD TRUNCATION ON LARGE MAPS (CAMP ID > 63 WRAP BUG)
+----------------------------------------------------------------------------------------------------
+Category: Protocol Engineering & Bit-Level Data Structures
+Severity: CRITICAL
+Reference in strategy_spec.md: Section 5.2 A & 5.3 (Lines 459, 527, 571-573)
+Reference in game_environment_model.md: Section 3.1 & 8.2 (Lines 106, 523)
+
+1. Failure Scenario & Breaking Point:
+   In Section 5.2 A:
+     `target_camp_id`: 6 bits (Valid range: 0..63).
+     Packed as: `val = (camp_id & 0x3F) | ...`
+   On large maps ($70 \times 70$ up to $100 \times 100$, such as `01big-world`, `01fracture`, `01corridors`):
+   - The total number of camp groups frequently exceeds 64 (e.g. 75 to 90 camp groups).
+   - When the bot selects Camp Group 65:
+     `camp_id & 0x3F = 65 & 63 = 1`.
+   - The camp ID is SILENTLY TRUNCATED from 65 to 1!
+   - All teammates reading shared memory receive `camp_id == 1`.
+   - Camp Group 1 is on the opposite corner of the map!
+   - Teammates immediately abandon Camp 65 and march 80 tiles across the map toward Camp 1!
+
+2. Impact on Match Outcome:
+   Catastrophic pathing desynchronization; bots scatter to opposite ends of the map and wander aimlessly.
+
+3. Required Architectural / Algorithmic Fix:
+   Expand `target_camp_id` to 7 bits (supporting up to 128 camp groups, 0..127):
+   Byte 0-1 bit reallocation:
+     Bits 0..6: `target_camp_id` (7 bits, 0..127)
+     Bits 7..9: `capture_state` (3 bits, 0..5)
+     Bits 10..12: `capture_timer` (3 bits, 0..5)
+     Bits 13..14: `capturer_handle` (2 bits, 0..3) [or 3 bits using Bit 15 if camp_locked moved]
+     Bit 15: `camp_locked` (1 bit)
+
+4. Regression Test Case Specification:
+   Test Name: `test_shared_memory_camp_id_overflow_handling`
+   File: `tests/test_shared_memory.py`
+   Setup: Pack camp_id = 65, 80, 120. Unpack from 8-byte buffer.
+   Assertion: Unpacked camp_id must equal exactly 65, 80, 120 (no wrap-around to 1, 16, 56).
+
+
+----------------------------------------------------------------------------------------------------
+[V-14] UNWRITTEN SHARED MEMORY FIELDS IN REFERENCE COORDINATOR (BYTES 4 & 5 WRITE DEFICIENCIES)
+----------------------------------------------------------------------------------------------------
+Category: Software Architecture & API Completeness
+Severity: CRITICAL
+Reference in strategy_spec.md: Section 5.2 C, 5.2 D, 5.3 (Lines 474-494, 508-592)
+Reference in game_environment_model.md: Section 2.3 (Lines 94-99)
+
+1. Failure Scenario & Breaking Point:
+   In Section 5.2 C and D, the specification defines:
+     Byte 4: `altar_status` (bits 0..1), `enemy_channeling` (bit 2), `altar_lock_needed` (bit 3).
+     Byte 5: `banker_handle` (bits 0..2), `banking_active` (bit 3), `banker_peel_req` (bit 4), `macro_stage` (bits 6..7).
+   In `SharedMemoryCoordinator` (Section 5.3):
+   - There are ONLY THREE write methods:
+     `write_target_camp`, `write_enemy_sighting`, and `write_round_sync`.
+   - There is NO `write_altar_status()`!
+   - There is NO `write_banker_status()`!
+   - Byte 5 is NEVER written anywhere in the entire codebase!
+   - Byte 4 bits 0..3 are NEVER written anywhere in the entire codebase!
+   - When `read_all()` runs, `banker_peel_req`, `banking_active`, `altar_status`, and `enemy_channeling`
+     are PERMANENTLY FALSE / 0!
+   - The entire altar lock and banker escort architecture described in Section 3.3 and 4.3 is completely
+     dead code that can never trigger at runtime!
+
+2. Impact on Match Outcome:
+   Team coordination for altar peeling and banker protection is completely non-functional.
+
+3. Required Architectural / Algorithmic Fix:
+   Implement the missing write methods in `SharedMemoryCoordinator`:
+   ```python
+   @staticmethod
+   def write_altar_status(status: int, enemy_channeling: bool, lock_needed: bool):
+       cur = cambc.shared_memory[4]
+       val = (cur & 0xF0) | (status & 0x03) | ((1 if enemy_channeling else 0) << 2) | ((1 if lock_needed else 0) << 3)
+       cambc.shared_memory[4] = val
+
+   @staticmethod
+   def write_banker_status(banker_handle: int, active: bool, peel_req: bool, stage: int):
+       val = (banker_handle & 0x07) | ((1 if active else 0) << 3) | ((1 if peel_req else 0) << 4) | ((stage & 0x03) << 6)
+       cambc.shared_memory[5] = val
+   ```
+
+4. Regression Test Case Specification:
+   Test Name: `test_shared_memory_bytes_4_and_5_full_roundtrip`
+   File: `tests/test_shared_memory.py`
+   Setup: Write altar_status=2, enemy_channeling=True, banker_handle=6, peel_req=True. Call read_all().
+   Assertion: Unpacked dictionary must accurately reflect all written fields without bit corruption.
+
+
+----------------------------------------------------------------------------------------------------
+[V-15] PYTHON WASM FUEL EXHAUSTION FROM UNBOUNDED MAP SCANS & MISSING EARLY-EXIT BFS
+----------------------------------------------------------------------------------------------------
+Category: Wasm Runtime Performance & Resource Management
+Severity: HIGH
+Reference in strategy_spec.md: Section 2.2 & 3.1 (Lines 101-120, 203-210)
+Reference in game_environment_model.md: Section 2.1 & 2.2 (Lines 53-68)
+
+1. Failure Scenario & Breaking Point:
+   In Python under Wasmtime, the per-turn fuel budget is 2,500,000 instructions (`cambc.constants`).
+   In Section 3.1:
+   - On a 100x100 map with 80 camp groups, a bot evaluates camp destinations.
+   - If the bot calls `DistanceField.compute()` inside a Python loop over candidate camps:
+     Each full 100x100 BFS flood fill expands up to 10,000 tiles (~25,000-40,000 fuel in Wasm).
+     Evaluating 40 camps = 40 * 35,000 = 1,400,000 fuel just in BFS calls!
+   - Combined with Python interpreter overhead (allocating lists, dictionaries, tuples, method calls):
+     Fuel counter exceeds 2,500,000 instructions!
+   - Engine SUSPENDS the bot mid-execution (`game_environment_model.md` Section 2.1).
+   - Turn terminates prematurely without moving or attacking.
+   - On the subsequent round, the bot resumes from the suspension point, wasting fuel from Turn 2
+     just to complete the previous turn's path calculation!
+
+2. Impact on Match Outcome:
+   Bot skips turns, stands frozen in combat, misses tributes, and dies to neutral monsters.
+
+3. Required Architectural / Algorithmic Fix:
+   Fuel Budgeting & Early-Exit DistanceField Queries:
+   1. Never compute DistanceField for all camps individually. Instead, compute ONE multi-source
+      DistanceField from `all_camp_tiles` as roots:
+        `field.compute(walls=blocked, roots=all_camp_spawn_tiles)`
+   2. Use early-exit `field.compute_to(walls, roots, destination, max_distance=30)`.
+   3. Check `cambc.fuel_remaining()` at the top of loops:
+        `if cambc.fuel_remaining() < 400_000: break`
+
+4. Regression Test Case Specification:
+   Test Name: `test_camp_selection_fuel_budget_compliance`
+   File: `tests/test_camp_utility.py`
+   Setup: Run camp selection logic on 100x100 grid with 80 camps.
+   Assertion: Total loop iterations must execute in under 1,500,000 simulated instructions.
+
+
+----------------------------------------------------------------------------------------------------
+[V-16] RANGED MOVE-THEN-ATTACK COOLDOWN CRASH (INVALID_ACTION_ATTACK_ALREADY_MOVED)
+----------------------------------------------------------------------------------------------------
+Category: Micro Tactical Combat & Action Economy Rules
+Severity: HIGH
+Reference in strategy_spec.md: Section 4.1 & 4.2 A (Lines 353-359, 367-373)
+Reference in game_environment_model.md: Section 6.1 & 6.2 (Lines 308-332)
+
+1. Failure Scenario & Breaking Point:
+   In Section 4.2 A, Vesper Vale's kiting sequence is specified:
+     1. Move 1 step (consumes attack allowance).
+     2. Cast Slot 0 (Attack Reset) -> restores `can_attack()`.
+     3. Fire Basic Attack from range 3.
+   What happens when Slot 0 is ON COOLDOWN?
+   - Slot 0 has an 8-turn cooldown (`COOLDOWN = 8`).
+   - For 7 out of 8 turns, Slot 0 cannot be cast!
+   - If Vesper moves 1 step, and then attempts to call `champion.attack(target)` while Slot 0 is cooling:
+   - `champion.can_attack()` is FALSE (`game_environment_model.md` Section 6.1: ranged mutual exclusion).
+   - Calling `champion.attack()` raises `ErrorCode.INVALID_ACTION_ATTACK_ALREADY_MOVED`!
+   - In Python, this throws an unhandled `RuntimeError`, immediately crashing the champion's turn!
+
+2. Impact on Match Outcome:
+   Vesper Vale crashes on 7 out of 8 turns while moving, forfeiting all subsequent actions and wards.
+
+3. Required Architectural / Algorithmic Fix:
+   Strict Cooldown-Gated Ranged Action Branching:
+   ```python
+   if me.base_stats().is_ranged:
+       if me.abilities()[0].is_ready():
+           # Can Move + Reset + Attack
+           me.move(step)
+           me.abilities()[0].use(me.position())
+           me.attack(target)
+       else:
+           # Mutual exclusion in effect!
+           if target_in_range and me.health() > 0.4:
+               me.attack(target) # Stand and shoot
+           else:
+               me.move(retreat_step) # Move and deliberately DO NOT call attack()
+   ```
+
+4. Regression Test Case Specification:
+   Test Name: `test_ranged_action_selection_when_attack_reset_cooling`
+   File: `tests/test_micro_combat.py`
+   Setup: Vesper Vale with Slot 0 cooldown = 4. Target in range 3.
+   Assertion: Bot must choose EITHER move OR attack; must NEVER attempt both on the same turn.
+
+
+----------------------------------------------------------------------------------------------------
+[V-17] ILLEGAL ACTION ATTEMPTS WHILE IN CHANNELED STATES (RECALL / TRIBUTE / TP EXCEPTIONS)
+----------------------------------------------------------------------------------------------------
+Category: Engine Contract & Action Allowance Verification
+Severity: HIGH
+Reference in strategy_spec.md: Section 3.3 & 3.4 (Lines 279-286, 298-302)
+Reference in game_environment_model.md: Section 6.1 & 9.3 (Lines 315, 612-617)
+
+1. Failure Scenario & Breaking Point:
+   Under `game_environment_model.md` Section 6.1:
+     "Channels: Starting a channel locks the champion out of other actions until complete or cancelled."
+   In Section 3.3, Marcella starts `submit_gems()` (duration 2 turn ends).
+   On the NEXT turn (Round R+1):
+   - Marcella's channel has 1 turn end remaining.
+   - If Marcella's turn code executes standard macro routines (`champion.move()`, `champion.attack()`):
+   - The engine raises `INVALID_ACTION_IS_SUBMITTING_GEMS`!
+   - The turn crashes.
+   - Conversely, while channeling Recall (`is_recalling()`), ANY incoming damage immediately interrupts
+     the recall (`game_environment_model.md` Section 9.3). If the bot assumes it is still recalling and calls
+     `end_turn()`, it stands idle in danger while an enemy slays it.
+
+2. Impact on Match Outcome:
+   Turn crashes from illegal actions while channeling, or idle death when channels are broken.
+
+3. Required Architectural / Algorithmic Fix:
+   Channel State Gatekeeper (Run at Turn Start):
+   ```python
+   if me.is_submitting_gems() or me.is_teleporting():
+       # Active channels that are immune to damage: yield turn immediately
+       me.end_turn()
+       return
+   if me.is_recalling():
+       # Check if interrupted by damage
+       if me.remaining_channel_time() == 0 or was_damaged_this_round():
+           # Interrupted! Cancel and resume combat/flee
+           me.cancel_recall()
+       else:
+           me.end_turn()
+           return
+   ```
+
+4. Regression Test Case Specification:
+   Test Name: `test_channeling_guard_prevents_illegal_actions`
+   File: `tests/test_micro_combat.py`
+   Setup: Champion state has SUBMITTING_GEMS flag set.
+   Assertion: Bot skips movement and attack logic; calls `end_turn()` directly.
+
+
+----------------------------------------------------------------------------------------------------
+[V-18] CAMP AGGRO TIEBREAKER MISALLOCATION (ASSASSIN TANKING 120 STR GOLEM HITS)
+----------------------------------------------------------------------------------------------------
+Category: Neutral AI Mechanics & Damage Funneling
+Severity: HIGH
+Reference in strategy_spec.md: Section 3.1 B (Lines 211-215)
+Reference in game_environment_model.md: Section 5.1 & 8.3 (Lines 231-234, 550)
+
+1. Failure Scenario & Breaking Point:
+   Section 3.1 B states: "Frontline tanks (Marcella / Ryth) step to Chebyshev distance 1 to lock aggro."
+   In `game_environment_model.md` Section 5.1 & 8.3:
+     "Target Selection: An awake monster evaluates all visible enemy champions within its attack range
+      and attacks the closest champion (breaking ties by lowest handle)."
+   Suppose Marcella (tank) and Vendetta (assassin) are BOTH attacking a Golem camp at distance 1.
+   - Suppose Vendetta was drafted first (Draft ID 2, handle = 1), while Marcella was drafted second (handle = 2).
+   - Distance from Golem to Marcella = 1.
+   - Distance from Golem to Vendetta = 1.
+   - Distance is TIED at 1 tile!
+   - Golem breaks ties by LOWEST HANDLE -> attacks Vendetta!
+   - Golem attacks with 120 STR!
+   - Vendetta (1,000 HP, 0 damage reduction) takes 240 damage in 2 turns.
+   - Vendetta is forced to retreat or die, while Marcella's 1,200 HP and Durability Emblem are wasted.
+
+2. Impact on Match Outcome:
+   Squishy carry/assassin takes heavy monster damage, ruining kill tempo and forcing early recalls.
+
+3. Required Architectural / Algorithmic Fix:
+   Strict Strict-Inequality Aggro Positioning:
+   When clearing camps with multiple melee champions:
+   - The designated tank MUST position at Chebyshev distance 1.
+   - ALL other melee champions (Vendetta / Heart of Ruin) must position at Chebyshev distance 2
+     (attacking with Slot 1 dashes or waiting until monster is locked), OR if attacking at distance 1,
+     verify that `tank.handle() < assassin.handle()`.
+
+4. Regression Test Case Specification:
+   Test Name: `test_camp_aggro_positioning_tiebreaker_safety`
+   File: `tests/test_micro_combat.py`
+   Setup: Golem camp at (5, 5). Tank handle=2 at (5, 6). Assassin handle=1 at (6, 5).
+   Assertion: Positioning algorithm must detect tiebreaker hazard and step assassin back to distance 2.
+
+
+----------------------------------------------------------------------------------------------------
+[V-19] DEAD CHAMPION TURN CRASH WHEN CALLING MAP-DEPENDENT APIS (POSITION() EXCEPTION)
+----------------------------------------------------------------------------------------------------
+Category: Engine Contract & Dead Bot Lifecycle
+Severity: HIGH
+Reference in strategy_spec.md: Section 6.3 (Lines 607-609)
+Reference in BotAPIPython.md: Line 3399 & 4295 ("raises Error if the unit is not visible")
+
+1. Failure Scenario & Breaking Point:
+   Section 6.3 notes: "Dead champions still receive a scheduled turn! ... dead champions can access the shop."
+   However, common bot code architectures start their turn loop with:
+     `my_pos = bc.me().position()`
+     `visible = bc.me().visible_tiles()`
+   When a champion is dead (in 60-round respawn cooldown):
+   - The champion entity has NO physical coordinates on the map.
+   - Calling `bc.me().position()` or `bc.me().visible_tiles()` raises a native C++ exception:
+     `cambc::error: unit is not visible / dead`!
+   - The bot crashes before reaching its shopping or shared memory code!
+   - The dead turn is completely lost.
+
+2. Impact on Match Outcome:
+   Dead champions fail to buy items or update shared memory, wasting the intended strategic advantage.
+
+3. Required Architectural / Algorithmic Fix:
+   Dead-Turn Guard Clause:
+   ```python
+   me = cambc.me()
+   if not me.is_alive():
+       # Strictly restricted to shop and shared memory
+       execute_dead_shopping(me)
+       execute_dead_shared_memory_sync(me)
+       cambc.end_turn()
+       return
+   ```
+
+4. Regression Test Case Specification:
+   Test Name: `test_dead_champion_turn_lifecycle_safety`
+   File: `tests/test_phase_transitions.py`
+   Setup: Mock champion with `is_alive() == False`. Execute turn entrypoint.
+   Assertion: Turn completes without raising exceptions; executes item buy and calls `end_turn()`.
+
+
+----------------------------------------------------------------------------------------------------
+[V-20] ALTAR LOCK PING-PONG DENIAL & TRIBUTE LOCKOUT TRAP
+----------------------------------------------------------------------------------------------------
+Category: Mechanics Exploitation & Objective Control
+Severity: HIGH
+Reference in strategy_spec.md: Section 3.3 C & 6.4 (Lines 274-278, 609-611)
+Reference in game_environment_model.md: Section 9.4 (Lines 627-636)
+
+1. Failure Scenario & Breaking Point:
+   In Section 3.3 C, the bot attacks enemy Altar Locks (5 basic attacks).
+   Consider our solo Marcella arriving at an altar with 25 gems, facing an enemy lock.
+   - Marcella attacks the lock: 1 attack/turn (plus 1 from Slot 0 every 8 turns).
+   - It takes Marcella 4-5 rounds of standing still to destroy the lock.
+   - While Marcella attacks the lock, an enemy champion carrying an Altar Lock (10g) stands nearby.
+   - On Round 5, Marcella destroys the lock.
+   - Immediately on the enemy's turn, the enemy places a NEW Altar Lock on the altar!
+   - The altar is locked again!
+   - Marcella is stuck in an infinite 5-hit attack loop, unable to tribute, while enemies chip her HP.
+
+2. Impact on Match Outcome:
+   Total banking denial; carry is killed with full bag of gems.
+
+3. Required Architectural / Algorithmic Fix:
+   Coordinated Lock Destruction & Preemptive Counter-Locking:
+   1. Never attempt solo lock clearance when enemy champions are within Chebyshev distance 3.
+   2. Require 2 allied champions to break the lock simultaneously (breaking 5 hits in 1-2 turns).
+   3. The INSTANT the enemy lock breaks, our banker must deploy an allied Altar Lock on the SAME TURN
+      before calling `submit_gems()`, preventing enemy re-locking.
+
+4. Regression Test Case Specification:
+   Test Name: `test_altar_lock_counter_deployment_on_break`
+   File: `tests/test_micro_combat.py`
+   Setup: Enemy lock at 1 hit remaining. Ally has Altar Lock consumable in inventory.
+   Assertion: Turn sequence must: 1. Destroy enemy lock -> 2. Deploy friendly lock -> 3. Start tribute.
+
+====================================================================================================
+END OF VULNERABILITY AUDIT REPORT
+====================================================================================================
